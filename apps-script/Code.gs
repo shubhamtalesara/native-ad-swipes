@@ -252,11 +252,11 @@ function processRow_(row, cfg, swipeOnly) {
     // 1) Scrape the ad (only fills what the user hasn't pasted manually).
     if (!swipeOnly && (!primary || !imageUrl)) {
       try {
-        const ad = scrapeFacebookAd_(adUrl);
+        const ad = scrapeFacebookAd_(adUrl, cfg);
         if (!primary && ad.primaryText) { primary = ad.primaryText; set(COL.ORIG_TEXT, primary); }
         if (!headline && ad.headline) { headline = ad.headline; set(COL.ORIG_HEADLINE, headline); }
         if (!imageUrl && ad.imageUrl) { imageUrl = ad.imageUrl; set(COL.ORIG_IMAGE_URL, imageUrl); }
-        log.push(`Scrape: text=${!!ad.primaryText} image=${!!ad.imageUrl}`);
+        log.push(`Scrape: text=${!!ad.primaryText} image=${!!ad.imageUrl} [${ad.source.join(', ')}]`);
       } catch (e) {
         log.push('Scrape failed: ' + e.message);
       }
@@ -346,30 +346,91 @@ function processRow_(row, cfg, swipeOnly) {
 }
 
 // ---------------------------------------------------------------------------
-// Facebook scraping (no API: reads the public HTML / embedded JSON)
+// Facebook scraping (no API: public page HTML, embed widget, Grok fallback)
 // ---------------------------------------------------------------------------
 
-function scrapeFacebookAd_(url) {
-  if (!/facebook\.com|fb\.com|fb\.me/i.test(url)) throw new Error('Not a Facebook URL');
+const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+
+/**
+ * Works with Ad Library links (facebook.com/ads/library/?id=…) and with
+ * normal post links (facebook.com/<page>/posts/<id>, /share/p/…, photo links).
+ * Strategy, stopping as soon as we have both text and image:
+ *   1. The page itself: embedded JSON + og: meta tags.
+ *   2. Facebook's public embed widget for the post (plugins/post.php), which
+ *      is server-rendered and usually readable without logging in.
+ *   3. Grok reads the cleaned embed text and picks the copy + main image.
+ */
+function scrapeFacebookAd_(url, cfg) {
+  if (!/facebook\.com|fb\.com|fb\.me|fb\.watch/i.test(url)) throw new Error('Not a Facebook URL');
+  const isAdLibrary = /\/ads\/library/i.test(url);
+  const result = { primaryText: '', headline: '', imageUrl: '', source: [] };
+  const merge = (r, label) => {
+    if (!r) return;
+    if (r.primaryText && r.primaryText.length > result.primaryText.length) { result.primaryText = r.primaryText; result.source.push(label + ':text'); }
+    if (!result.headline && r.headline) result.headline = r.headline;
+    if (!result.imageUrl && r.imageUrl) { result.imageUrl = r.imageUrl; result.source.push(label + ':image'); }
+  };
+
+  // 1) The page itself.
+  let finalUrl = url;
+  try {
+    const page = fetchFb_(url);
+    finalUrl = page.finalUrl || url;
+    merge(parsePageHtml_(page.html, url), 'page');
+  } catch (e) { result.source.push('page failed: ' + e.message); }
+
+  // 2) Embed widget (posts only). og:description is often cut off, so always try it for posts.
+  if (!isAdLibrary) {
+    const postUrl = canonicalPostUrl_(finalUrl) || canonicalPostUrl_(url) || url;
+    try {
+      const embedUrl = 'https://www.facebook.com/plugins/post.php?href=' + encodeURIComponent(postUrl) + '&show_text=true&width=500';
+      const embed = fetchFb_(embedUrl).html;
+      const parsed = parseEmbedHtml_(embed);
+      merge(parsed, 'embed');
+
+      // 3) Let Grok make sense of the embed if the markup changed.
+      if ((!result.primaryText || !result.imageUrl) && cfg && embed.length > 500) {
+        try { merge(grokExtractPost_(embed, cfg), 'grok'); } catch (e) { result.source.push('grok extract failed'); }
+      }
+    } catch (e) { result.source.push('embed failed: ' + e.message); }
+  }
+
+  result.primaryText = cleanPostText_(result.primaryText);
+  return result;
+}
+
+function fetchFb_(url) {
   const res = UrlFetchApp.fetch(url, {
     muteHttpExceptions: true,
     followRedirects: true,
     headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+      'User-Agent': BROWSER_UA,
       'Accept-Language': 'en-US,en;q=0.9',
       'Accept': 'text/html,application/xhtml+xml',
+      'Sec-Fetch-Mode': 'navigate',
     },
   });
-  if (res.getResponseCode() >= 400) throw new Error('Facebook returned HTTP ' + res.getResponseCode());
-  let html = res.getContentText();
+  if (res.getResponseCode() >= 400) throw new Error('HTTP ' + res.getResponseCode());
+  const html = res.getContentText();
+  const canon = (html.match(/<link rel="canonical" href="([^"]+)"/) || [])[1];
+  return { html, finalUrl: canon ? decodeHtml_(canon) : '' };
+}
 
+/** Turns /share/p/…, permalink.php?story_fbid=…&id=…, etc. into a URL the embed widget accepts. */
+function canonicalPostUrl_(u) {
+  if (!u) return '';
+  u = u.replace(/^https?:\/\/(m|mbasic|web|business)\.facebook\.com/i, 'https://www.facebook.com');
+  if (/\/(posts|photos|videos|permalink\.php|story\.php|photo\.php|photo\/)/i.test(u)) return u.split('#')[0];
+  return '';
+}
+
+function parsePageHtml_(html, url) {
   // Ad Library pages can embed several ads: focus on the one whose id is in the URL.
   const idMatch = url.match(/[?&]id=(\d+)/);
-  if (idMatch) {
+  if (/\/ads\/library/i.test(url) && idMatch) {
     const at = html.indexOf('"ad_archive_id":"' + idMatch[1] + '"');
     if (at > -1) html = html.slice(Math.max(0, at - 20000), at + 60000);
   }
-
   const jsonStr = (re) => {
     const m = html.match(re);
     if (!m) return '';
@@ -380,32 +441,116 @@ function scrapeFacebookAd_(url) {
     const m = html.match(re);
     return m ? decodeHtml_(m[1]) : '';
   };
+  const S = '"((?:[^"\\\\]|\\\\.)*)"';
 
   let primaryText =
-    jsonStr(/"body":\{"text":"((?:[^"\\]|\\.)*)"/) ||
-    jsonStr(/"message":\{"text":"((?:[^"\\]|\\.)*)"/) ||
+    jsonStr(new RegExp('"body":\\{"text":' + S)) ||
+    jsonStr(new RegExp('"message":\\{(?:"[a-z_]+":[^{}]*?,)?"text":' + S)) ||
     meta('og:description') || meta('description');
-  let headline =
-    jsonStr(/"title":"((?:[^"\\]|\\.)*)","link_description"/) ||
-    jsonStr(/"link_title":"((?:[^"\\]|\\.)*)"/) || '';
+  const headline =
+    jsonStr(new RegExp('"title":' + S + ',"link_description"')) ||
+    jsonStr(new RegExp('"link_title":' + S)) || '';
   let imageUrl =
-    jsonStr(/"original_image_url":"((?:[^"\\]|\\.)*)"/) ||
-    jsonStr(/"resized_image_url":"((?:[^"\\]|\\.)*)"/) ||
-    jsonStr(/"video_preview_image_url":"((?:[^"\\]|\\.)*)"/) ||
+    jsonStr(new RegExp('"original_image_url":' + S)) ||
+    jsonStr(new RegExp('"resized_image_url":' + S)) ||
+    jsonStr(new RegExp('"photo_image":\\{"uri":' + S)) ||
+    jsonStr(new RegExp('"video_preview_image_url":' + S)) ||
     meta('og:image');
 
-  // Ad Library templating placeholders are not real copy.
   if (/\{\{product\./.test(primaryText)) primaryText = '';
-  if (/^Facebook$|log in|see posts, photos/i.test(primaryText)) primaryText = '';
-  if (/static\.xx\.fbcdn|rsrc\.php/.test(imageUrl)) imageUrl = '';
-
+  if (/^Facebook$|log in|log into facebook|see posts, photos and more/i.test(primaryText)) primaryText = '';
+  if (!isContentImage_(imageUrl)) imageUrl = '';
   return { primaryText: primaryText.trim(), headline: headline.trim(), imageUrl };
+}
+
+function parseEmbedHtml_(html) {
+  // Post text lives in the "post_message" / "userContent" block.
+  let primaryText = '';
+  const start = html.search(/data-testid="post_message"|class="[^"]*userContent[^"]*"/);
+  if (start > -1) {
+    let block = html.slice(start, start + 30000);
+    const end = block.search(/<div[^>]+(?:class="[^"]*(?:mtm|_3x-2|uiScaledImageContainer|_5pcm)[^"]*"|data-testid="(?:UFI|story-subtitle))/);
+    if (end > 0) block = block.slice(0, end);
+    block = block.replace(/<span class="text_exposed_hide">[\s\S]*?<\/span>/g, '');
+    primaryText = htmlToText_(block.replace(/^[^>]*>/, ''));
+  }
+
+  // Main image: the biggest scontent/fbcdn image that is not an avatar or emoji.
+  let imageUrl = '';
+  const imgs = [];
+  const re = /<img[^>]+src="([^"]+)"[^>]*>/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    const tag = m[0];
+    const src = decodeHtml_(m[1]);
+    if (!isContentImage_(src)) continue;
+    const w = Number((tag.match(/width="(\d+)"/) || [])[1] || 0);
+    const scaled = /scaledImageFit|_46-i|img _1-?/.test(tag) ? 1000 : 0;
+    imgs.push({ src, score: w + scaled });
+  }
+  imgs.sort((a, b) => b.score - a.score);
+  if (imgs.length) imageUrl = imgs[0].src;
+  return { primaryText, headline: '', imageUrl, _images: imgs.map(i => i.src) };
+}
+
+function isContentImage_(src) {
+  if (!src || !/^https?:\/\//.test(src)) return false;
+  if (!/scontent|fbcdn\.net/.test(src)) return false;
+  if (/static\.xx\.fbcdn|rsrc\.php|\/emoji|_s\.jpg/.test(src)) return false;
+  if (/\/t1\.6435-1\/|\/t39\.30808-1\//.test(src)) return false; // profile pictures
+  // Thumbnails like p50x50 / s40x40 are avatars; real post images are bigger.
+  const sizes = (src.match(/[ps](\d{2,4})x(\d{2,4})/g) || []).map(t => Math.max.apply(null, t.slice(1).split('x').map(Number)));
+  if (sizes.length && Math.max.apply(null, sizes) < 200) return false;
+  return true;
+}
+
+function grokExtractPost_(html, cfg) {
+  const imgs = [];
+  const re = /<img[^>]+src="([^"]+)"/gi;
+  let m;
+  while ((m = re.exec(html)) && imgs.length < 12) {
+    const src = decodeHtml_(m[1]);
+    if (isContentImage_(src)) imgs.push(src);
+  }
+  const text = htmlToText_(html).slice(0, 8000);
+  const out = grokJson_(cfg.textModel, [{ role: 'user', content:
+    'Below is the visible text of a public Facebook post embed, followed by its image URLs. ' +
+    'Return JSON {"primary_text": the post\'s caption exactly as written (keep line breaks and emojis, drop UI words ' +
+    'like Like, Comment, Share, See more, page name, date), "headline": link headline if any else "", ' +
+    '"image_index": index of the main post image in the list (-1 if none)}.\n\nTEXT:\n"""' + text + '"""\n\nIMAGES:\n' +
+    imgs.map((u, i) => i + ': ' + u).join('\n') }], 0);
+  const idx = Number(out.image_index);
+  return {
+    primaryText: String(out.primary_text || '').trim(),
+    headline: String(out.headline || '').trim(),
+    imageUrl: idx >= 0 && idx < imgs.length ? imgs[idx] : '',
+  };
+}
+
+function htmlToText_(html) {
+  return decodeHtml_(html
+    .replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<img[^>]+alt="([^"]*)"[^>]*>/gi, '$1')          // emojis are <img alt="😀">
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h\d)>/gi, '\n')
+    .replace(/<[^>]+>/g, ''))
+    .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function cleanPostText_(t) {
+  return String(t || '')
+    .replace(/(…|\.\.\.)\s*See more\s*$/i, '')
+    .replace(/\s*See more\s*$/i, '')
+    .replace(/\s*See translation\s*$/i, '')
+    .trim();
 }
 
 function decodeHtml_(s) {
   return s.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;|&#x27;/g, "'")
     .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&nbsp;/g, ' ');
 }
 
 // ---------------------------------------------------------------------------

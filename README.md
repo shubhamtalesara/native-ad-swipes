@@ -49,7 +49,16 @@ Fill in at least **Brand Name, Product / Offer, Product Description, Target Audi
 | Make Drive Files Public | Needed for the `=IMAGE()` previews to show in the sheet |
 
 ### 6. Use it
-1. On the **Ads** tab, paste one Facebook ad URL per row in column A. Ad Library links (`facebook.com/ads/library/?id=…`) work best.
+1. On the **Ads** tab, paste one Facebook link per row in column A. Both kinds work:
+   - **Post links** such as `https://www.facebook.com/61575064170764/posts/122185499246835472` (also `/share/p/…`, `permalink.php?…` and photo links)
+   - **Ad Library links** such as `facebook.com/ads/library/?id=…`
+
+   For post links the script tries three ways to read the post, in this order. It stops once it has both the text and the image:
+   1. The post page itself (the preview tags Facebook adds for link sharing, plus the page's embedded data)
+   2. Facebook's public **embed widget** for that post, the same one websites use to embed posts. It usually shows the full caption without a login.
+   3. Grok, which reads the embed's text and picks out the caption and the main image
+
+   The Log column shows which method found the text and the image.
 2. Click **Ad Swiper → ▶ Process new rows**. This processes every row whose Status is empty or `RETRY`.
 3. Optional: click **Start auto-run (every 10 min)**. New rows you paste are then processed automatically, even with the sheet closed.
 
